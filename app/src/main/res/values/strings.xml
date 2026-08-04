@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">骑行畅聊</string>
+    <string name="create_team">创建队伍</string>
+    <string name="join_team">加入队伍</string>
+    <string name="end_ride">结束骑行</string>
+    <string name="leave_team">退出队伍</string>
+    <string name="pin_hint">请输入 6 位 PIN 码</string>
+    <string name="channel_name">通话服务</string>
+    <string name="channel_description">保持骑行通话持续运行</string>
+    <string name="notification_title">骑行畅聊通话中</string>
+    <string name="notification_text">网络已连接，麦克风开启</string>
+    <string name="unsupported_device">您的手机不支持骑行畅聊，需要 Android 14 及以上系统</string>
+    <string name="permission_required">需要授予麦克风、蓝牙和位置权限才能使用骑行畅聊</string>
+</resources>
