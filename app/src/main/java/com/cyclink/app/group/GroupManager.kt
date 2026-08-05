@@ -298,25 +298,7 @@ class GroupManager(private val context: Context) {
                 // 注入音频管线引用
                 bridge.setAudioPipeline(pipeline)
 
-                // 路由: 采集 → Socket 发送（先设回调，再 start，避免竞态）
-                pipeline.setOnAudioCaptured { pcmData ->
-                    bridge.send(pcmData)
-                }
-
-                // 路由: Socket 接收 → 混音播放
-                bridge.setOnDataReceived { pcmData ->
-                    pipeline.onRemoteAudioReceived("peer", pcmData)
-                }
-
-                // 断线自动重连
-                bridge.setOnDisconnected {
-                    if (_state.value == GroupState.CONNECTED) {
-                        Timber.d("TCP 意外断开，尝试重新连接...")
-                        mainHandler.post { reconnect() }
-                    }
-                }
-
-                // Wi-Fi Direct 就绪后启动音频管线（Leader 和 Member 都走这个路径）
+                // Wi-Fi Direct 就绪后启动音频管线（只启动一次）
                 if (pipeline.state.value != AudioPipeline.State.RUNNING) {
                     try {
                         pipeline.start()
@@ -325,24 +307,99 @@ class GroupManager(private val context: Context) {
                     }
                 }
 
-                // Wi-Fi Direct 就绪意味着双方已联通，成员数至少 2
-                if (_groupInfo.value.memberCount < 2) {
-                    _groupInfo.value = _groupInfo.value.copy(memberCount = 2)
-                }
-
                 if (groupInfo.value.role == Role.LEADER) {
-                    // Leader: 启动 TCP Server（带 PIN 验证），等待 Member 连接
+                    // ===== GO 端: 多 Member 支持 =====
+
+                    // 采集音频 → 广播给所有 Member
+                    pipeline.setOnAudioCaptured { pcmData ->
+                        meshManager.getMemberBridges().values.forEach { it.send(pcmData) }
+                        // 首个连接 (bridge) 也要发送
+                        if (bridge.connectionState.value) {
+                            bridge.send(pcmData)
+                        }
+                    }
+
+                    // 新 Member 加入的回调: 为每个新连接配置桥接
+                    bridge.setOnNewConnection { newBridge ->
+                        val memberId = newBridge.connectionId
+                        Timber.d("新 Member 已连接: $memberId")
+                        meshManager.getMemberBridges()[memberId] = newBridge
+
+                        // 配置新 bridge 的回调
+                        newBridge.setAudioPipeline(pipeline)
+                        newBridge.setOnDataReceived { srcId2, pcmData ->
+                            // 1. 加入混音器 (用真实的 memberId)
+                            pipeline.onRemoteAudioReceived(memberId, pcmData)
+                            // 2. 转发给其他成员 (排除来源)
+                            meshManager.getMemberBridges().forEach { (id, b) ->
+                                if (id != memberId && b.connectionState.value) {
+                                    b.send(pcmData)
+                                }
+                            }
+                            // 也转发给首个连接的 bridge (如果在 memberBridges 中还没加)
+                            if (bridge.connectionState.value && bridge.connectionId != memberId) {
+                                bridge.send(pcmData)
+                            }
+                        }
+                        newBridge.setOnDisconnected {
+                            Timber.d("Member 断开: $memberId")
+                            meshManager.getMemberBridges().remove(memberId)
+                            _groupInfo.value = _groupInfo.value.copy(
+                                memberCount = meshManager.getMemberBridges().size + 1
+                            )
+                        }
+                        _groupInfo.value = _groupInfo.value.copy(
+                            memberCount = meshManager.getMemberBridges().size + 1
+                        )
+                    }
+
+                    // 首个连接的 bridge 也配置同样的转发逻辑
+                    bridge.setOnDataReceived { srcId2, pcmData ->
+                        val memberId = bridge.connectionId
+                        pipeline.onRemoteAudioReceived(memberId, pcmData)
+                        meshManager.getMemberBridges().forEach { (id, b) ->
+                            if (id != memberId && b.connectionState.value) {
+                                b.send(pcmData)
+                            }
+                        }
+                    }
+                    bridge.setOnDisconnected {
+                        if (_state.value == GroupState.CONNECTED) {
+                            Timber.d("TCP 意外断开，尝试重新连接...")
+                            mainHandler.post { reconnect() }
+                        }
+                    }
+
+                    // 启动 TCP Server（持续 accept，不 break）
                     bridge.setVerifyPin(groupInfo.value.pin)
                     bridge.startServer()
                 } else {
-                    // Member: 连接 Leader 的 TCP Server（含 PIN 验证握手）
-                    // 失败时自动尝试下一个 Wi-Fi Direct 设备
+                    // ===== Member 端: 单连接（不变）=====
+                    pipeline.setOnAudioCaptured { pcmData ->
+                        bridge.send(pcmData)
+                    }
+                    bridge.setOnDataReceived { memberId, pcmData ->
+                        pipeline.onRemoteAudioReceived(memberId, pcmData)
+                    }
+                    bridge.setOnDisconnected {
+                        if (_state.value == GroupState.CONNECTED) {
+                            Timber.d("TCP 意外断开，尝试重新连接...")
+                            mainHandler.post { reconnect() }
+                        }
+                    }
                     bridge.setOnConnectFailed {
                         meshManager.getWifiDirectManager().verifyFailedTryNext()
                     }
                     val goIp = meshManager.getWifiDirectManager().getGoIpAddress()
                     bridge.connect(goIp, verifyPin = groupInfo.value.pin)
                 }
+
+                // Wi-Fi Direct 就绪意味着双方已联通，成员数至少 2
+                if (_groupInfo.value.memberCount < 2) {
+                    _groupInfo.value = _groupInfo.value.copy(memberCount = 2)
+                }
+
+                // 原 Leader/Member 分支代码已合并到上面，此处删除旧代码
             }
 
             override fun onWifiDirectError(error: String) {

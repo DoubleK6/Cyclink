@@ -51,9 +51,13 @@ class AudioSocketBridge {
     private var verifyPin: String? = null
     private var srcId: Int = 0 // 本机设备标识
 
-    private var onDataReceived: ((ByteArray) -> Unit)? = null
+    private var onDataReceived: ((String, ByteArray) -> Unit)? = null
     private var onConnectFailed: (() -> Unit)? = null
     private var onDisconnected: (() -> Unit)? = null
+    private var onNewConnection: ((AudioSocketBridge) -> Unit)? = null
+
+    /** 当前连接的设备标识 (BT 地址后 4 字节) */
+    var connectionId: String = ""
 
     @Volatile private var lastRecvTime = 0L
     @Volatile private var lastSendTime = 0L
@@ -77,9 +81,11 @@ class AudioSocketBridge {
 
     fun setVerifyPin(pin: String) { verifyPin = pin }
     fun setAudioPipeline(pipeline: AudioPipeline) { this.audioPipeline = pipeline }
-    fun setOnDataReceived(callback: ((ByteArray) -> Unit)?) { onDataReceived = callback }
+    fun setOnDataReceived(callback: ((String, ByteArray) -> Unit)?) { onDataReceived = callback }
     fun setOnConnectFailed(callback: (() -> Unit)?) { onConnectFailed = callback }
     fun setOnDisconnected(callback: (() -> Unit)?) { onDisconnected = callback }
+    /** GO 端: 新的 Member 已通过 PIN 验证，需要创建新 Bridge */
+    fun setOnNewConnection(callback: ((AudioSocketBridge) -> Unit)?) { onNewConnection = callback }
 
     // ==================== 连接管理 ====================
 
@@ -94,19 +100,45 @@ class AudioSocketBridge {
                 serverSocket = ServerSocket(port)
                 Timber.d("Server 已启动，监听 $port")
 
+                var isFirstConnection = true
                 while (isRunning.get()) {
-                    socket = serverSocket!!.accept()
-                    Timber.d("Client 已连接 ${socket?.inetAddress}")
-                    dataOut = DataOutputStream(socket!!.outputStream)
-                    dataIn = DataInputStream(socket!!.inputStream)
+                    val clientSocket = serverSocket!!.accept()
+                    Timber.d("Client 已连接 ${clientSocket.inetAddress}")
+                    val out = DataOutputStream(clientSocket.outputStream)
+                    val input = DataInputStream(clientSocket.inputStream)
 
-                    if (handleVerifyHandshake()) {
+                    if (handleVerifyHandshake(clientSocket, input, out)) {
                         Timber.d("验证通过，开始帧传输")
-                        startTransfer()
-                        break
+                        if (isFirstConnection) {
+                            // 第一个连接: 使用当前 bridge 实例
+                            socket = clientSocket
+                            dataOut = out
+                            dataIn = input
+                            connectionId = clientSocket.inetAddress.hostAddress ?: "unknown"
+                            startTransfer()
+                            isFirstConnection = false
+                        } else {
+                            // 后续连接: 创建新 bridge 实例
+                            val newBridge = AudioSocketBridge()
+                            newBridge.srcId = srcId
+                            newBridge.verifyPin = verifyPin
+                            newBridge.audioPipeline = audioPipeline
+                            newBridge.apply {
+                                socket = clientSocket
+                                dataOut = out
+                                dataIn = input
+                                connectionId = clientSocket.inetAddress.hostAddress ?: "unknown"
+                                scope = CoroutineScope(Dispatchers.IO)
+                                isRunning.set(true)
+                            }
+                            onNewConnection?.invoke(newBridge)
+                            newBridge.startTransfer()
+                        }
                     } else {
                         Timber.d("验证失败，关闭连接等待下一个")
-                        closeQuietly()
+                        try { input.close() } catch (_: Exception) {}
+                        try { out.close() } catch (_: Exception) {}
+                        try { clientSocket.close() } catch (_: Exception) {}
                     }
                 }
             } catch (e: Exception) {
@@ -274,7 +306,7 @@ class AudioSocketBridge {
                         TYPE_HEARTBEAT -> { hbRecvCountFlow.value++ }
                         TYPE_AUDIO -> {
                             if (payLen == FRAME_SIZE && safeReadFully(input, audioBuf, FRAME_SIZE)) {
-                                onDataReceived?.invoke(audioBuf.copyOf())
+                                onDataReceived?.invoke(connectionId, audioBuf.copyOf())
                                 recvAudioCountFlow.value++
                             }
                         }
@@ -353,12 +385,14 @@ class AudioSocketBridge {
 
     // ==================== 验证握手 ====================
 
-    private fun handleVerifyHandshake(): Boolean {
+    private fun handleVerifyHandshake(
+        clientSocket: Socket,
+        input: DataInputStream,
+        output: DataOutputStream
+    ): Boolean {
         if (verifyPin == null) return true
         try {
-            socket?.soTimeout = 5000
-            val input = dataIn ?: return false
-            val output = dataOut ?: return false
+            clientSocket.soTimeout = 5000
             val buf = ByteArray(128)
             val len = input.read(buf)
             if (len <= 0) return false
@@ -369,7 +403,7 @@ class AudioSocketBridge {
                 if (receivedPin == verifyPin) {
                     output.write("CYCLINK:OK\n".toByteArray())
                     output.flush()
-                    socket?.soTimeout = 0
+                    clientSocket.soTimeout = 0
                     return true
                 }
             }

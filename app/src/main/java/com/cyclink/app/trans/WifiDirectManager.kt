@@ -15,6 +15,7 @@ import android.net.wifi.p2p.WifiP2pManager
 import android.os.Handler
 import android.os.Looper
 import timber.log.Timber
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Wi-Fi Direct P2P 管理器
@@ -35,10 +36,11 @@ class WifiDirectManager(private val context: Context) {
     private var listener: WifiDirectListener? = null
 
     private var isGroupOwner = false
-    private var isConnected = false
+    private var connectedCount = AtomicInteger(0)
     @Volatile private var wifiP2pEnabled = false
     private var localP2pMac: String? = null
     private var goIpAddress: String = GO_IP
+    @Volatile private var isDiscoveringOrConnecting = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -65,6 +67,8 @@ class WifiDirectManager(private val context: Context) {
         fun onConnected()
         /** Wi-Fi Direct 断开 */
         fun onDisconnected()
+        /** 本机 P2P MAC 地址已就绪 (可写入 BLE 广播供 Member 直连) */
+        fun onP2pMacReady(mac: String) {}
         /** 错误 */
         fun onError(error: String)
     }
@@ -80,7 +84,7 @@ class WifiDirectManager(private val context: Context) {
                 }
                 WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
                     Timber.d("Wi-Fi Direct peers 变化")
-                    if (!isConnected && !isGroupOwner) {
+                    if (connectedCount.get() == 0 && !isGroupOwner) {
                         requestPeers()
                     }
                 }
@@ -90,21 +94,34 @@ class WifiDirectManager(private val context: Context) {
                     )
                     if (networkInfo?.isConnected == true) {
                         Timber.d("Wi-Fi Direct 已连接")
-                        isConnected = true
+                        connectedCount.incrementAndGet()
                         // 获取 Group Owner IP
                         requestConnectionInfo()
                     } else {
                         Timber.d("Wi-Fi Direct 已断开")
-                        isConnected = false
+                        connectedCount.set(0)
                         mainHandler.post { listener?.onDisconnected() }
+                        // Member 逐个试设备: 连到非 GO 设备后被断开，继续试下一个
+                        if (!isGroupOwner && pendingDevices.isNotEmpty() && pendingIndex < pendingDevices.size) {
+                            mainHandler.post { tryNextDevice() }
+                        } else {
+                            // 没有待试设备了，释放标志让 WIFI_P2P_PEERS_CHANGED 可以触发新发现
+                            isDiscoveringOrConnecting = false
+                        }
                     }
                 }
                 WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION -> {
                     val device = intent.getParcelableExtra<WifiP2pDevice>(
                         WifiP2pManager.EXTRA_WIFI_P2P_DEVICE
                     )
-                    localP2pMac = device?.deviceAddress
-                    Timber.d("本机 Wi-Fi Direct MAC: $localP2pMac, 状态: ${device?.status}")
+                    val newMac = device?.deviceAddress
+                    // 排除 Android 隐私占位 MAC，只在首次获取到真实 MAC 时通知
+                    if (newMac != null && newMac != "02:00:00:00:00:00"
+                        && newMac != localP2pMac) {
+                        localP2pMac = newMac
+                        Timber.d("本机 Wi-Fi Direct MAC: $localP2pMac, 状态: ${device?.status}")
+                        mainHandler.post { listener?.onP2pMacReady(newMac) }
+                    }
                 }
             }
         }
@@ -150,7 +167,11 @@ class WifiDirectManager(private val context: Context) {
             override fun onSuccess() {
                 isGroupOwner = true
                 Timber.d("Wi-Fi Direct Group 创建成功")
-                mainHandler.post { listener?.onGroupCreated() }
+                mainHandler.post {
+                    listener?.onGroupCreated()
+                    // 建组后查询 Group Info 获取真实 P2P MAC，作为广播回调的补充
+                    requestGroupInfoForMac()
+                }
             }
             override fun onFailure(reason: Int) {
                 val msg = when (reason) {
@@ -183,7 +204,10 @@ class WifiDirectManager(private val context: Context) {
             override fun onSuccess() {
                 isGroupOwner = true
                 Timber.d("Wi-Fi Direct Group 创建成功${if (retryCount > 0) " (第${retryCount + 1}次尝试)" else ""}")
-                mainHandler.post { listener?.onGroupCreated() }
+                mainHandler.post {
+                    listener?.onGroupCreated()
+                    requestGroupInfoForMac()
+                }
             }
             override fun onFailure(reason: Int) {
                 val msg = when (reason) {
@@ -231,7 +255,8 @@ class WifiDirectManager(private val context: Context) {
     }
 
     private fun discoverPeersWithRetry(retryCount: Int) {
-        if (isConnected || isGroupOwner) return
+        if (connectedCount.get() > 0 || isGroupOwner) return
+        if (retryCount == 0 && isDiscoveringOrConnecting) return
 
         if (wifiP2pManager == null || channel == null) return
 
@@ -261,16 +286,24 @@ class WifiDirectManager(private val context: Context) {
 
     private fun requestPeers() {
         if (wifiP2pManager == null || channel == null) return
-        if (isConnected || isGroupOwner) return
+        if (connectedCount.get() > 0 || isGroupOwner) return
+        if (isDiscoveringOrConnecting) return
+        isDiscoveringOrConnecting = true
 
         wifiP2pManager.requestPeers(channel!!) { peers: WifiP2pDeviceList? ->
             val deviceList = peers?.deviceList ?: emptyList()
             Timber.d("发现 ${deviceList.size} 个 Wi-Fi Direct 设备")
 
+            // 过滤: 排除占位 MAC 和打印机
             val available = deviceList.filter {
-                it.status == WifiP2pDevice.AVAILABLE || it.status == WifiP2pDevice.INVITED
+                val isPlaceholderMac = it.deviceAddress == "00:00:00:00:00:00"
+                        || it.deviceAddress == "02:00:00:00:00:00"
+                val isPrinter = it.deviceName.startsWith("DIRECT-") || it.deviceName.startsWith("EPSON")
+                (it.status == WifiP2pDevice.AVAILABLE || it.status == WifiP2pDevice.INVITED)
+                        && !isPlaceholderMac
+                        && it.deviceName.isNotBlank()
             }.sortedBy {
-                // 非打印机优先（排在前面先试）
+                // 非打印机优先
                 if (it.deviceName.startsWith("DIRECT-") || it.deviceName.startsWith("EPSON")) 1 else 0
             }
 
@@ -283,6 +316,10 @@ class WifiDirectManager(private val context: Context) {
                 pendingDevices.addAll(available)
                 pendingIndex = 0
                 tryNextDevice()
+            } else {
+                Timber.d("无可连接设备，重新发现")
+                isDiscoveringOrConnecting = false
+                mainHandler.postDelayed({ discoverPeersWithRetry(0) }, DISCOVERY_RETRY_MS)
             }
         }
     }
@@ -292,6 +329,7 @@ class WifiDirectManager(private val context: Context) {
         if (pendingIndex >= pendingDevices.size) {
             Timber.d("所有设备已尝试，重新发现")
             pendingDevices.clear()
+            isDiscoveringOrConnecting = false
             mainHandler.postDelayed({ discoverPeersWithRetry(0) }, DISCOVERY_RETRY_MS)
             return
         }
@@ -307,8 +345,8 @@ class WifiDirectManager(private val context: Context) {
         if (wifiP2pManager != null && channel != null) {
             wifiP2pManager.removeGroup(channel, null)
         }
-        isConnected = false
-        mainHandler.postDelayed({ tryNextDevice() }, 1000L)
+        isDiscoveringOrConnecting = false
+        mainHandler.postDelayed({ discoverPeersWithRetry(0) }, DISCOVERY_RETRY_MS)
     }
 
     /**
@@ -352,6 +390,28 @@ class WifiDirectManager(private val context: Context) {
                 mainHandler.postDelayed({ tryNextDevice() }, 500L)
             }
         })
+    }
+
+    /**
+     * 建组后通过 requestGroupInfo 获取 GO 的真实 P2P MAC
+     * 作为 WIFI_P2P_THIS_DEVICE_CHANGED 广播的备用路径
+     */
+    private fun requestGroupInfoForMac() {
+        if (wifiP2pManager == null || channel == null || !isGroupOwner) return
+        try {
+            wifiP2pManager.requestGroupInfo(channel!!) { group: WifiP2pGroup? ->
+                val goDevice = group?.owner ?: return@requestGroupInfo
+                val mac = goDevice.deviceAddress
+                if (mac != null && mac != "02:00:00:00:00:00"
+                    && mac != localP2pMac) {
+                    localP2pMac = mac
+                    Timber.d("从 GroupInfo 获取 GO MAC: $mac")
+                    mainHandler.post { listener?.onP2pMacReady(mac) }
+                }
+            }
+        } catch (e: Exception) {
+            Timber.e(e, "requestGroupInfo 获取 MAC 失败")
+        }
     }
 
     private fun requestConnectionInfo() {
@@ -463,7 +523,7 @@ class WifiDirectManager(private val context: Context) {
     /**
      * Wi-Fi Direct 是否已连接
      */
-    fun isP2pConnected(): Boolean = isConnected
+    fun isP2pConnected(): Boolean = connectedCount.get() > 0
 
     /**
      * 判断两个 MAC 地址是否匹配（精确匹配或最后 1 字节差 1，适应 BT/Wi-Fi MAC 偏移）
@@ -501,7 +561,8 @@ class WifiDirectManager(private val context: Context) {
             }
         }
         isGroupOwner = false
-        isConnected = false
+        connectedCount.set(0)
+        isDiscoveringOrConnecting = false
         isInitialized = false
         Timber.d("Wi-Fi Direct 已停止")
     }

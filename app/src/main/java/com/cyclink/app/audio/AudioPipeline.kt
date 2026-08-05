@@ -153,6 +153,9 @@ class AudioPipeline(private val audioManager: AudioManager) {
         Timber.d("音频管线已停止")
     }
 
+    /** 接收音频帧计数，用于节流日志 */
+    private var recvFrameCount = 0L
+
     /**
      * 接收远端音频数据，送入混音器播放
      */
@@ -164,7 +167,12 @@ class AudioPipeline(private val audioManager: AudioManager) {
         val rawLevel = (rawRms / 8000.0).toFloat().coerceIn(0f, 1f)
         smoothedRecvLevel = 0.3f * rawLevel + 0.7f * smoothedRecvLevel
         _recvAudioLevel.value = smoothedRecvLevel
-        Timber.d("接收电平: RMS=%.1f, level=%.3f, smoothed=%.3f".format(rawRms, rawLevel, smoothedRecvLevel))
+        recvFrameCount++
+
+        // 每 50 帧 (2 秒) 打印一次，防止刷屏
+        if (recvFrameCount % 50 == 1L) {
+            Timber.d("接收电平[%d]: RMS=%.1f, level=%.3f, smoothed=%.3f, node=%s".format(recvFrameCount, rawRms, rawLevel, smoothedRecvLevel, nodeId))
+        }
 
         mixer.addStream(nodeId, pcmData)
     }
@@ -211,10 +219,12 @@ class AudioPipeline(private val audioManager: AudioManager) {
                             val rawLevel = (rawRms / 8000.0).toFloat().coerceIn(0f, 1f)
                             smoothedSendLevel = 0.3f * rawLevel + 0.7f * smoothedSendLevel
                             _sendAudioLevel.value = smoothedSendLevel
-                            if (capFrames % 50 == 1L) {
-                                Timber.d("发送电平: RMS=%.1f, level=%.3f, smoothed=%.3f".format(rawRms, rawLevel, smoothedSendLevel))
-                            }
                         }
+                    }
+
+                    // 每 50 帧 (2 秒) 打印一次，防止刷屏
+                    if (capFrames % 50 == 1L) {
+                        Timber.d("发送心跳[%d]: smoothed=%.3f, muted=%b, callback=%b, bytesRead=%d".format(capFrames, smoothedSendLevel, isMicMuted, onAudioCaptured != null, bytesRead))
                     }
 
                     if (!isMicMuted) {
@@ -230,9 +240,6 @@ class AudioPipeline(private val audioManager: AudioManager) {
                     }
                 }
                 capFrames++
-                if (capFrames % 50 == 1L) {
-                    Timber.d("采集心跳: ${capFrames}帧, callback=${onAudioCaptured != null}, muted=$isMicMuted, bytesRead=$bytesRead")
-                }
             }
             Timber.d("采集线程退出")
         }

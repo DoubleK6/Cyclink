@@ -39,6 +39,9 @@ class MeshManager(private val context: Context) {
     /** BLE 发现的设备地址集合（PeerHandle 不存在，直接用 BT 地址追踪） */
     private val blePeerAddresses = ConcurrentHashMap<String, PeerInfo>()
 
+    /** GO 端: 已连接的 Member bridge 映射 (memberId → AudioSocketBridge) */
+    private val memberBridges = ConcurrentHashMap<String, com.cyclink.app.trans.AudioSocketBridge>()
+
     data class PeerInfo(
         val peerHandle: PeerHandle? = null,
         val pin: String,
@@ -132,6 +135,7 @@ class MeshManager(private val context: Context) {
         bleDiscoveryManager.stop()
         discoveredPeers.clear()
         blePeerAddresses.clear()
+        memberBridges.clear()
         routingTable.clear()
         wifiDirectStarted = false
     }
@@ -140,6 +144,7 @@ class MeshManager(private val context: Context) {
     fun getLeAudioManager(): LeAudioManager = leAudioManager
     fun getAudioSocketBridge(): AudioSocketBridge = audioSocketBridge
     fun getWifiDirectManager(): WifiDirectManager = wifiDirectManager
+    fun getMemberBridges(): ConcurrentHashMap<String, com.cyclink.app.trans.AudioSocketBridge> = memberBridges
 
     // ==================== 内部方法 ====================
 
@@ -281,6 +286,17 @@ class MeshManager(private val context: Context) {
                 Timber.d("Wi-Fi Direct: Group 已创建，等待 Member 连接...")
                 // Leader 建组后启动 TCP Server
                 listener?.onWifiDirectReady()
+            }
+
+            override fun onP2pMacReady(mac: String) {
+                Timber.d("Wi-Fi Direct: 本机 P2P MAC 就绪: $mac")
+                if (isLeader) {
+                    // Leader 将真实 P2P MAC 写入 BLE 广播，供后续 Member 直连
+                    val macBytes = mac.split(":").map { it.toInt(16).toByte() }.toByteArray()
+                    if (macBytes.size == 6) {
+                        bleDiscoveryManager.updateAdvertisingWithMac(macBytes)
+                    }
+                }
             }
 
             override fun onConnected() {

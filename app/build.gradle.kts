@@ -1,8 +1,23 @@
+import java.io.File
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+// 从 keystore.properties 读取签名密码（文件在 .gitignore 中不提交）
+fun File.readProps(): Map<String, String> {
+    if (!exists()) return emptyMap()
+    return readLines()
+        .filter { "=" in it && !it.trimStart().startsWith("#") }
+        .associate { line ->
+            val (k, v) = line.split("=", limit = 2)
+            k.trim() to v.trim()
+        }
+}
+
+val keystoreProps = rootProject.file("keystore.properties").readProps()
 
 android {
     namespace = "com.cyclink.app"
@@ -16,6 +31,15 @@ android {
         versionName = "1.0.0"
     }
 
+    signingConfigs {
+        create("release") {
+            storeFile = rootProject.file(keystoreProps["storeFile"] ?: "cyclink-release.jks")
+            storePassword = keystoreProps["storePassword"] ?: ""
+            keyAlias = keystoreProps["keyAlias"] ?: "cyclink"
+            keyPassword = keystoreProps["keyPassword"] ?: ""
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -23,6 +47,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 
