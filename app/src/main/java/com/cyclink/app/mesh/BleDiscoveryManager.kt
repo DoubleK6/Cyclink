@@ -186,9 +186,11 @@ class BleDiscoveryManager(private val context: Context) {
                 bytesToMac(rawData.copyOfRange(6, 12))
             } else null
 
-            Timber.d("BLE 扫描结果: ${result.device.address}, PIN=$discoveredPin, wifiMac=$wifiP2pMac")
+            val pinMatch = discoveredPin == targetPin
+            Timber.d("BLE 扫描结果: ${result.device.address}, discovered=$discoveredPin, target=$targetPin, match=$pinMatch, wifiMac=$wifiP2pMac")
 
-            if (discoveredPin == targetPin) {
+            if (pinMatch) {
+                Timber.d("PIN 匹配，回调 listener...")
                 listener?.onPeerDiscovered(result.device.address, discoveredPin, wifiP2pMac)
             }
         }

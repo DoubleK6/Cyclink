@@ -170,9 +170,9 @@ class AudioPipeline(private val audioManager: AudioManager) {
         recvFrameCount++
 
         // 每 50 帧 (2 秒) 打印一次，防止刷屏
-        if (recvFrameCount % 50 == 1L) {
-            Timber.d("接收电平[%d]: RMS=%.1f, level=%.3f, smoothed=%.3f, node=%s".format(recvFrameCount, rawRms, rawLevel, smoothedRecvLevel, nodeId))
-        }
+//        if (recvFrameCount % 50 == 1L) {
+//            Timber.d("接收电平[%d]: RMS=%.1f, level=%.3f, smoothed=%.3f, node=%s".format(recvFrameCount, rawRms, rawLevel, smoothedRecvLevel, nodeId))
+//        }
 
         mixer.addStream(nodeId, pcmData)
     }
@@ -223,9 +223,9 @@ class AudioPipeline(private val audioManager: AudioManager) {
                     }
 
                     // 每 50 帧 (2 秒) 打印一次，防止刷屏
-                    if (capFrames % 50 == 1L) {
-                        Timber.d("发送心跳[%d]: smoothed=%.3f, muted=%b, callback=%b, bytesRead=%d".format(capFrames, smoothedSendLevel, isMicMuted, onAudioCaptured != null, bytesRead))
-                    }
+//                    if (capFrames % 50 == 1L) {
+//                        Timber.d("发送心跳[%d]: smoothed=%.3f, muted=%b, callback=%b, bytesRead=%d".format(capFrames, smoothedSendLevel, isMicMuted, onAudioCaptured != null, bytesRead))
+//                    }
 
                     if (!isMicMuted) {
                         val frameData = buffer.copyOf(bytesRead)

@@ -1,5 +1,7 @@
 package com.cyclink.app.trans
 
+import android.net.wifi.p2p.WifiP2pGroup
+import android.net.wifi.p2p.WifiP2pManager
 import com.cyclink.app.audio.AudioPipeline
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -7,12 +9,15 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import timber.log.Timber
+import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 
 /**
  * TCP Socket 音频 + 心跳桥接
@@ -31,6 +36,7 @@ class AudioSocketBridge {
         private const val VERSION: Byte = 0x01
         private const val TYPE_HEARTBEAT: Byte = 0x00
         private const val TYPE_AUDIO: Byte = 0x01
+        private const val TYPE_CONTROL: Byte = 0x02
         private const val HEADER_SIZE = 14
         private const val FRAME_SIZE = AudioPipeline.FRAME_SIZE // 1280
 
@@ -40,6 +46,8 @@ class AudioSocketBridge {
 
     private var scope = CoroutineScope(Dispatchers.IO)
     private val isRunning = AtomicBoolean(false)
+    /** accept 循环独立于数据传输：心跳超时停传输但不停 accept */
+    private val isServerRunning = AtomicBoolean(false)
     private val writeLock = Any()
 
     private var serverSocket: ServerSocket? = null
@@ -55,9 +63,25 @@ class AudioSocketBridge {
     private var onConnectFailed: (() -> Unit)? = null
     private var onDisconnected: (() -> Unit)? = null
     private var onNewConnection: ((AudioSocketBridge) -> Unit)? = null
+    /** Member 收到 GO 返回的自身 P2P MAC + standby 标记时回调 */
+    var onMacReceived: ((mac: String, isStandby: Boolean) -> Unit)? = null
+
+    /** Member 收到 GO 的 standby 指派时回调（运行时 CONTROL 帧） */
+    var onStandbyAssigned: (() -> Unit)? = null
+
+    /** GO 端: 主 bridge 断连后收到新连接时回调，参数为新 connectionId */
+    var onRebound: ((newConnectionId: String) -> Unit)? = null
+
+    private var hadPreviousConnection = false
 
     /** 当前连接的设备标识 (BT 地址后 4 字节) */
     var connectionId: String = ""
+
+    /** 标记此 bridge 为 TCP Server 持有者，关闭时保留 ServerSocket */
+    @Volatile var isServerOwner = false
+
+    /** GO 端: 下一个连接的 Member 是否应被指定为 standby */
+    @Volatile var needsStandby = true
 
     @Volatile private var lastRecvTime = 0L
     @Volatile private var lastSendTime = 0L
@@ -89,10 +113,18 @@ class AudioSocketBridge {
 
     // ==================== 连接管理 ====================
 
+    /** GO 端收到 Member 告知的 GO MAC 时回调 */
+    var onGoMacReceived: ((String) -> Unit)? = null
+
     /** Leader: 启动 TCP Server */
-    fun startServer(port: Int = 12345) {
-        if (isRunning.get()) return
+    fun startServer(
+        port: Int = 12345,
+        p2pManager: WifiP2pManager? = null,
+        p2pChannel: WifiP2pManager.Channel? = null
+    ) {
+        if (isServerRunning.get()) return
         scope = CoroutineScope(Dispatchers.IO)
+        isServerRunning.set(true)
         isRunning.set(true)
 
         scope.launch {
@@ -100,23 +132,29 @@ class AudioSocketBridge {
                 serverSocket = ServerSocket(port)
                 Timber.d("Server 已启动，监听 $port")
 
-                var isFirstConnection = true
-                while (isRunning.get()) {
+                while (isServerRunning.get()) {
                     val clientSocket = serverSocket!!.accept()
                     Timber.d("Client 已连接 ${clientSocket.inetAddress}")
                     val out = DataOutputStream(clientSocket.outputStream)
                     val input = DataInputStream(clientSocket.inputStream)
 
-                    if (handleVerifyHandshake(clientSocket, input, out)) {
-                        Timber.d("验证通过，开始帧传输")
-                        if (isFirstConnection) {
-                            // 第一个连接: 使用当前 bridge 实例
+                    val giveStandby = needsStandby
+                    if (handleVerifyHandshake(clientSocket, input, out, p2pManager, p2pChannel, giveStandby)) {
+                        Timber.d("验证通过，开始帧传输, standby=$giveStandby")
+                        if (giveStandby) {
+                            needsStandby = false
+                        }
+                        if (socket == null) {
+                            // 主 bridge 收到连接（首次或断连后的重连）
                             socket = clientSocket
                             dataOut = out
                             dataIn = input
                             connectionId = clientSocket.inetAddress.hostAddress ?: "unknown"
+                            if (hadPreviousConnection) {
+                                onRebound?.invoke(connectionId)
+                            }
+                            hadPreviousConnection = true
                             startTransfer()
-                            isFirstConnection = false
                         } else {
                             // 后续连接: 创建新 bridge 实例
                             val newBridge = AudioSocketBridge()
@@ -143,14 +181,15 @@ class AudioSocketBridge {
                 }
             } catch (e: Exception) {
                 Timber.e(e, "Server 失败")
+                isServerRunning.set(false)
                 isRunning.set(false)
             }
         }
     }
 
-    /** Member: 连接 Leader（含验证握手） */
+    /** Member: 连接 Leader（含验证握手 + MAC 交换） */
     @JvmOverloads
-    fun connect(host: String = "192.168.49.1", port: Int = 12345, verifyPin: String? = null) {
+    fun connect(host: String = "192.168.49.1", port: Int = 12345, verifyPin: String? = null, goMac: String? = null) {
         if (isRunning.get()) return
         scope = CoroutineScope(Dispatchers.IO)
         isRunning.set(true)
@@ -162,21 +201,42 @@ class AudioSocketBridge {
                 dataOut = DataOutputStream(socket!!.outputStream)
                 dataIn = DataInputStream(socket!!.inputStream)
 
-                // 验证握手
+                // 验证握手 + MAC 交换
                 if (verifyPin != null) {
-                    val msg = "CYCLINK:VERIFY:$verifyPin\n"
+                    // 构建握手消息: CYCLINK:VERIFY:pin[:GO_MAC=mac]
+                    val msg = buildString {
+                        append("CYCLINK:VERIFY:$verifyPin")
+                        if (!goMac.isNullOrEmpty()) append(":GO_MAC=$goMac")
+                        append("\n")
+                    }
                     dataOut!!.write(msg.toByteArray())
                     dataOut!!.flush()
-                    val respBuf = ByteArray(32)
-                    val len = dataIn!!.read(respBuf)
-                    val respStr = if (len > 0) String(respBuf, 0, len).trim() else ""
+                    // 逐字节读到 \n 为止（不吞掉后续二进制帧数据）
+                    val respSb = StringBuilder()
+                    while (true) {
+                        val b = dataIn!!.read()
+                        if (b == -1 || b == '\n'.code) break
+                        respSb.append(b.toChar())
+                    }
+                    val respStr = respSb.toString().trim()
                     Timber.d("TCP 验证响应: '$respStr'")
-                    if (respStr != "CYCLINK:OK") {
+                    if (!respStr.startsWith("CYCLINK:OK")) {
                         Timber.e("验证失败: $respStr")
                         closeQuietly()
                         isRunning.set(false)
                         onConnectFailed?.invoke()
                         return@launch
+                    }
+                    // 解析 GO 返回的自身 MAC + standby 标记
+                    val afterOk = respStr.removePrefix("CYCLINK:OK")
+                    val isStandby = afterOk.contains(":STANDBY=true")
+                    val yourMac = afterOk
+                        .substringAfter(":YOUR_MAC=", "")
+                        .substringBefore(":STANDBY=")
+                        .takeIf { it.isNotEmpty() }
+                    if (yourMac != null) {
+                        Timber.w("Member 自身 P2P MAC: $yourMac, standby=$isStandby")
+                        onMacReceived?.invoke(yourMac, isStandby)
                     }
                 }
 
@@ -192,17 +252,24 @@ class AudioSocketBridge {
 
     fun stop() {
         isRunning.set(false)
+        isServerRunning.set(false)
         connectionState.value = false
         closeQuietly()
         scope.cancel()
         Timber.d("已停止: 音频发=${sendAudioCountFlow.value}/收=${recvAudioCountFlow.value}, 心跳发=${hbSendCountFlow.value}/收=${hbRecvCountFlow.value}")
     }
 
-    private fun closeQuietly() {
+    /**
+     * 静默关闭连接资源
+     * @param closeServer false 时保留 ServerSocket（心跳超时断开 Member 不杀服务端 accept 循环）
+     */
+    private fun closeQuietly(closeServer: Boolean = true) {
         try { dataIn?.close() } catch (_: Exception) {}
         try { dataOut?.close() } catch (_: Exception) {}
         try { socket?.close() } catch (_: Exception) {}
-        try { serverSocket?.close() } catch (_: Exception) {}
+        if (closeServer) {
+            try { serverSocket?.close() } catch (_: Exception) {}
+        }
         socket = null; dataOut = null; dataIn = null
     }
 
@@ -310,6 +377,12 @@ class AudioSocketBridge {
                                 recvAudioCountFlow.value++
                             }
                         }
+                        TYPE_CONTROL -> {
+                            val ctrlBuf = ByteArray(payLen.coerceAtMost(256))
+                            if (safeReadFully(input, ctrlBuf, ctrlBuf.size)) {
+                                handleControlFrame(ctrlBuf)
+                            }
+                        }
                         else -> {
                             safeSkip(input, payLen)
                         }
@@ -354,7 +427,8 @@ class AudioSocketBridge {
             Timber.w("心跳超时 ${elapsed / 1000}s，连接断开")
             isRunning.set(false)
             connectionState.value = false
-            closeQuietly()
+            // 服务端持有者只关数据连接，保留 ServerSocket 继续 accept
+            closeQuietly(closeServer = !isServerOwner)
         }
     }
 
@@ -383,12 +457,66 @@ class AudioSocketBridge {
         } catch (_: Exception) {}
     }
 
-    // ==================== 验证握手 ====================
+    // ==================== CONTROL 帧 ====================
 
-    private fun handleVerifyHandshake(
+    /** GO 端: 发送 standby 指派给指定 Member */
+    fun sendStandbyDesignation() {
+        sendControl("""{"type":"standby"}""".toByteArray())
+    }
+
+    /** 发送 CONTROL 帧 */
+    private fun sendControl(payload: ByteArray) {
+        if (!isRunning.get()) return
+        try {
+            synchronized(writeLock) {
+                val out = dataOut ?: return
+                out.writeShort(MAGIC.toInt())
+                out.writeByte(VERSION.toInt())
+                out.writeByte(TYPE_CONTROL.toInt())
+                out.writeInt(++seqNum)
+                out.writeInt(srcId)
+                out.writeShort(payload.size)
+                out.write(payload)
+                out.flush()
+            }
+        } catch (e: Exception) {
+            Timber.e(e, "发送 CONTROL 帧失败")
+        }
+    }
+
+    /** 处理收到的 CONTROL 帧 */
+    private fun handleControlFrame(payload: ByteArray) {
+        try {
+            val json = JSONObject(String(payload))
+            when (json.optString("type")) {
+                "standby" -> {
+                    Timber.w("收到 GO 的 standby 指派")
+                    onStandbyAssigned?.invoke()
+                }
+                else -> Timber.d("未知 CONTROL 类型: ${json.optString("type")}")
+            }
+        } catch (e: Exception) {
+            Timber.w(e, "CONTROL 帧解析失败")
+        }
+    }
+
+    // ==================== 验证握手 + MAC 交换 ====================
+
+    /**
+     * GO 端处理验证握手:
+     * 1. 解析 "CYCLINK:VERIFY:pin[:GO_MAC=mac]"
+     * 2. 如果 Member 告知了 GO 的 MAC，回调通知外层
+     * 3. 验证 PIN
+     * 4. 查询 Member 的 P2P MAC (requestGroupInfo)
+     * 5. 发送 "CYCLINK:OK[:YOUR_MAC=mac][:STANDBY=true]"
+     */
+    private suspend fun handleVerifyHandshake(
         clientSocket: Socket,
         input: DataInputStream,
-        output: DataOutputStream
+        output: DataOutputStream,
+        p2pManager: WifiP2pManager?,
+        p2pChannel: WifiP2pManager.Channel?,
+        isFirstMember: Boolean = false
     ): Boolean {
         if (verifyPin == null) return true
         try {
@@ -398,20 +526,71 @@ class AudioSocketBridge {
             if (len <= 0) return false
             val msg = String(buf, 0, len).trim()
             Timber.d("收到验证请求: '$msg'")
-            if (msg.startsWith("CYCLINK:VERIFY:")) {
-                val receivedPin = msg.substringAfter("CYCLINK:VERIFY:").trim()
-                if (receivedPin == verifyPin) {
-                    output.write("CYCLINK:OK\n".toByteArray())
-                    output.flush()
-                    clientSocket.soTimeout = 0
-                    return true
-                }
+            if (!msg.startsWith("CYCLINK:VERIFY:")) {
+                output.write("CYCLINK:FAIL\n".toByteArray())
+                output.flush()
+                return false
             }
-            output.write("CYCLINK:FAIL\n".toByteArray())
+
+            // 解析: "CYCLINK:VERIFY:pin" 或 "CYCLINK:VERIFY:pin:GO_MAC=xx:xx:xx:xx:xx:xx"
+            val afterPrefix = msg.substringAfter("CYCLINK:VERIFY:")
+            val pin = afterPrefix.substringBefore(":")
+            val goMac = afterPrefix.substringAfter(":GO_MAC=", "").takeIf { it.isNotEmpty() }
+
+            // Member 告知了 GO 的 MAC → 通知外层更新
+            if (goMac != null) {
+                Timber.w("收到 Member 告知的 GO P2P MAC: $goMac")
+                onGoMacReceived?.invoke(goMac)
+            }
+
+            if (pin != verifyPin) {
+                Timber.w("PIN 不匹配: 期望 $verifyPin, 收到 $pin")
+                output.write("CYCLINK:FAIL\n".toByteArray())
+                output.flush()
+                return false
+            }
+
+            // 查询 Member 的 P2P MAC
+            val memberMac = queryMemberMac(clientSocket.inetAddress.hostAddress, p2pManager, p2pChannel)
+
+            // 发送 OK + YOUR_MAC
+            val response = buildString {
+                append("CYCLINK:OK")
+                if (memberMac != null) append(":YOUR_MAC=$memberMac")
+                if (isFirstMember) append(":STANDBY=true")
+                append("\n")
+            }
+            Timber.d("握手响应: '${response.trim()}'")
+            output.write(response.toByteArray())
             output.flush()
+            clientSocket.soTimeout = 0
+            return true
         } catch (e: Exception) {
             Timber.d("验证握手异常: ${e.message}")
         }
         return false
+    }
+
+    /** 通过 requestGroupInfo 查询新连接 Member 的 P2P MAC */
+    private suspend fun queryMemberMac(
+        clientIp: String?,
+        p2pManager: WifiP2pManager?,
+        p2pChannel: WifiP2pManager.Channel?
+    ): String? {
+        if (p2pManager == null || p2pChannel == null || clientIp == null) return null
+        return try {
+            suspendCancellableCoroutine { cont ->
+                p2pManager.requestGroupInfo(p2pChannel) { group: WifiP2pGroup? ->
+                    val clients = group?.clientList ?: emptyList()
+                    Timber.d("GroupInfo 客户端列表: ${clients.map { "${it.deviceName}(${it.deviceAddress})" }}")
+                    // clientList 按连接顺序排列，最后加入的就是当前握手的 Member
+                    val mac = clients.lastOrNull()?.deviceAddress
+                    cont.resume(mac)
+                }
+            }
+        } catch (e: Exception) {
+            Timber.e(e, "查询 Member MAC 异常")
+            null
+        }
     }
 }

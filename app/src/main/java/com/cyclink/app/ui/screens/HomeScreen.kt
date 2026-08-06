@@ -1,5 +1,7 @@
 package com.cyclink.app.ui.screens
 
+import android.app.Activity
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -12,6 +14,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -30,6 +33,22 @@ fun HomeScreen() {
     var showPinDialog by remember { mutableStateOf(false) }
     var pinInput by remember { mutableStateOf("") }
     var createdPin by remember { mutableStateOf<String?>(null) }
+    var showExitDialog by remember { mutableStateOf(false) }
+
+    val context = LocalContext.current
+
+    // 系统返回键处理
+    BackHandler(enabled = groupState != GroupManager.GroupState.IDLE) {
+        when (groupState) {
+            GroupManager.GroupState.CREATING, GroupManager.GroupState.JOINING -> {
+                groupManager.leaveTeam()
+            }
+            GroupManager.GroupState.CONNECTED -> {
+                showExitDialog = true
+            }
+            else -> {}
+        }
+    }
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -195,7 +214,14 @@ fun HomeScreen() {
                     val recvAudioCount by bridge.recvAudioCountFlow.collectAsState()
                     val hbSendCount by bridge.hbSendCountFlow.collectAsState()
                     val hbRecvCount by bridge.hbRecvCountFlow.collectAsState()
-                    val isConnected by bridge.connectionState.collectAsState()
+                    // GO 端: 通过 memberCount 判断 (memberBridges.size + 1 > 1 表示有人在线)
+                    // Member 端: 通过自身 bridge 的连接状态判断
+                    val isConnectedByBridge by bridge.connectionState.collectAsState()
+                    val isConnected = if (groupInfo.role == GroupManager.Role.LEADER) {
+                        groupInfo.memberCount > 1
+                    } else {
+                        isConnectedByBridge
+                    }
 
                     AudioStatusPanel(
                         sendLevel = sendLevel,
@@ -320,6 +346,39 @@ fun HomeScreen() {
             },
             dismissButton = {
                 TextButton(onClick = { showPinDialog = false; pinInput = "" }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+
+    // 退出确认弹窗（CONNECTED 状态下按返回键触发）
+    if (showExitDialog) {
+        val isLeader = groupInfo.role == GroupManager.Role.LEADER
+        AlertDialog(
+            onDismissRequest = { showExitDialog = false },
+            title = { Text(if (isLeader) "解散队伍" else "退出队伍") },
+            text = {
+                Text(
+                    if (isLeader) "解散队伍后所有队员将断开连接，确定要解散吗？"
+                    else "退出队伍后仍可重新加入，确定要退出吗？"
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showExitDialog = false
+                        if (isLeader) groupManager.disbandTeam() else groupManager.leaveTeam()
+                    },
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error
+                    )
+                ) {
+                    Text(if (isLeader) "解散" else "退出")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showExitDialog = false }) {
                     Text("取消")
                 }
             }

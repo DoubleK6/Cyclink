@@ -49,7 +49,10 @@ class GroupManager(private val context: Context) {
         val pin: String = "",
         val role: Role = Role.MEMBER,
         val memberCount: Int = 0,
-        val networkKey: ByteArray = ByteArray(0)
+        val networkKey: ByteArray = ByteArray(0),
+        val selfMac: String = "",       // 本机 P2P MAC
+        val goMac: String? = null,      // GO 的 P2P MAC (仅 Member 侧有效)
+        val isStandby: Boolean = false  // 是否为 GO 指定的备用 GO
     )
 
     private val meshManager = MeshManager(context)
@@ -195,11 +198,68 @@ class GroupManager(private val context: Context) {
     }
 
     /**
-     * 处理 Leader 掉线（自动选举新 Leader）
+     * GO 掉线处理。只有 GO 指定的 standby 可以晋升，而且晋升前要 BLE 扫 3 秒
+     * 确认 GO 真的没了（防止自己信号不好误判 GO 掉线）。
      */
     fun onLeaderLost() {
-        if (leaderElection.shouldBecomeLeader()) {
-            promoteToLeader()
+        if (_state.value != GroupState.CONNECTED || isReconnecting) return
+        if (_groupInfo.value.role == Role.LEADER) return
+        isReconnecting = true
+
+        val pin = _groupInfo.value.pin
+        val isStandby = _groupInfo.value.isStandby
+        Timber.w("GO 掉线, isStandby=$isStandby")
+
+        // 停止当前连接
+        val bridge = meshManager.getAudioSocketBridge()
+        bridge.setOnDisconnected(null)
+        knownMemberIds.clear()
+        meshManager.stop()
+        meshManager.getWifiDirectManager().init()
+
+        if (isStandby) {
+            // 备用 GO：先 BLE 扫 3 秒确认 GO 真的没了
+            Timber.w("standby: BLE 扫描 3s 确认 GO 是否存活...")
+            meshManager.startElectionScan(pin) { _ ->
+                // 扫到 GO 广播 → GO 还活着，是我自己信号不好，重连回去
+                Timber.w("standby: GO 仍存活，重新加入")
+                meshManager.stopElectionScan()
+                _groupInfo.value = GroupInfo(pin = pin, role = Role.MEMBER)
+                _state.value = GroupState.JOINING
+                meshManager.joinAsMember(pin)
+                startForegroundService()
+                isReconnecting = false
+            }
+            mainHandler.postDelayed({
+                if (!isReconnecting) return@postDelayed
+                // 5 秒了还没扫到 → GO 真死了，晋升
+                Timber.w("standby: GO 确认死亡，晋升为 Leader")
+                meshManager.stopElectionScan()
+                val knownMac = _groupInfo.value.selfMac  // 晋升前捕获已知 P2P MAC，写入初始 BLE 广播
+                Timber.w("standby: 晋升前 selfMac=\"$knownMac\" (isStandby=${_groupInfo.value.isStandby})")
+                _groupInfo.value = GroupInfo(pin = pin, role = Role.LEADER, memberCount = 1)
+                meshManager.startAsLeader(pin, knownMac)
+                _state.value = GroupState.CONNECTED
+                startForegroundService()
+                isReconnecting = false
+            }, 5000L)
+        } else {
+            // 非 standby：等 BLE 扫到 GO 广播再启动 Wi-Fi Direct，确保 preferredMac 先设置
+            Timber.d("非 standby，BLE 扫描等待 GO/standby...")
+            _groupInfo.value = GroupInfo(pin = pin, role = Role.MEMBER)
+            _state.value = GroupState.JOINING
+            startForegroundService()
+            meshManager.startElectionScan(pin) { foundGoMac ->
+                Timber.d("非 standby 扫到 GO (MAC=$foundGoMac)，开始连接")
+                meshManager.stopElectionScan()
+                // 设置 preferredMac 后再启动 discoverPeers，只连这个 MAC
+                if (foundGoMac.isNotEmpty() && foundGoMac != "unknown"
+                    && foundGoMac != "02:00:00:00:00:00") {
+                    meshManager.getWifiDirectManager().preferredMac = foundGoMac
+                }
+                meshManager.joinAsMember(pin)
+                isReconnecting = false
+            }
         }
     }
 
@@ -308,73 +368,96 @@ class GroupManager(private val context: Context) {
                 }
 
                 if (groupInfo.value.role == Role.LEADER) {
-                    // ===== GO 端: 多 Member 支持 =====
+                    // ===== GO 端: 所有 Member (含第一个) 统一管理 =====
+                    val memberBridges = meshManager.getMemberBridges()
+                    var standbyMemberId: String? = null  // GO 端跟踪当前 standby
 
-                    // 采集音频 → 广播给所有 Member
-                    pipeline.setOnAudioCaptured { pcmData ->
-                        meshManager.getMemberBridges().values.forEach { it.send(pcmData) }
-                        // 首个连接 (bridge) 也要发送
-                        if (bridge.connectionState.value) {
-                            bridge.send(pcmData)
+                    // 将第一个连接的 bridge 也纳入 memberBridges
+                    val firstMemberId = bridge.connectionId.ifEmpty { "go-self" }
+                    memberBridges[firstMemberId] = bridge
+                    standbyMemberId = firstMemberId  // 第一个 Member 必定是 standby
+
+                    // 标记为服务端持有者：心跳断开时不关 ServerSocket
+                    bridge.isServerOwner = true
+
+                    /** standby 离开后从剩余 Member 中指定新 standby */
+                    fun reassignStandbyIfNeeded(leftMemberId: String) {
+                        if (leftMemberId != standbyMemberId) return
+                        standbyMemberId = null
+                        val newStandbyId = memberBridges.keys.firstOrNull()
+                        if (newStandbyId != null) {
+                            standbyMemberId = newStandbyId
+                            memberBridges[newStandbyId]?.sendStandbyDesignation()
+                            Timber.w("GO: standby $leftMemberId 离开，指派 $newStandbyId 为新 standby")
+                        } else {
+                            bridge.needsStandby = true
+                            Timber.w("GO: 所有 Member 已断开，下一个连接者将成为 standby")
                         }
                     }
 
-                    // 新 Member 加入的回调: 为每个新连接配置桥接
+                    // 为某个 bridge 配置统一的收发回调
+                    fun setupMemberBridge(b: com.cyclink.app.trans.AudioSocketBridge, memberId: String) {
+                        b.setAudioPipeline(pipeline)
+                        b.setOnDataReceived { _, pcmData ->
+                            pipeline.onRemoteAudioReceived(memberId, pcmData)
+                            // 转发给其他成员 (排除来源)
+                            memberBridges.forEach { (id, other) ->
+                                if (id != memberId && other.connectionState.value) {
+                                    other.send(pcmData)
+                                }
+                            }
+                        }
+                        b.setOnDisconnected {
+                            Timber.d("Member 断开: $memberId (剩余 ${memberBridges.size - 1})")
+                            memberBridges.remove(memberId)
+                            _groupInfo.value = _groupInfo.value.copy(
+                                memberCount = memberBridges.size + 1
+                            )
+                            reassignStandbyIfNeeded(memberId)
+                        }
+                    }
+
+                    // 配置第一个 bridge
+                    setupMemberBridge(bridge, firstMemberId)
+
+                    // 新 Member 加入的回调
                     bridge.setOnNewConnection { newBridge ->
                         val memberId = newBridge.connectionId
                         Timber.d("新 Member 已连接: $memberId")
-                        meshManager.getMemberBridges()[memberId] = newBridge
-
-                        // 配置新 bridge 的回调
-                        newBridge.setAudioPipeline(pipeline)
-                        newBridge.setOnDataReceived { srcId2, pcmData ->
-                            // 1. 加入混音器 (用真实的 memberId)
-                            pipeline.onRemoteAudioReceived(memberId, pcmData)
-                            // 2. 转发给其他成员 (排除来源)
-                            meshManager.getMemberBridges().forEach { (id, b) ->
-                                if (id != memberId && b.connectionState.value) {
-                                    b.send(pcmData)
-                                }
-                            }
-                            // 也转发给首个连接的 bridge (如果在 memberBridges 中还没加)
-                            if (bridge.connectionState.value && bridge.connectionId != memberId) {
-                                bridge.send(pcmData)
-                            }
-                        }
-                        newBridge.setOnDisconnected {
-                            Timber.d("Member 断开: $memberId")
-                            meshManager.getMemberBridges().remove(memberId)
-                            _groupInfo.value = _groupInfo.value.copy(
-                                memberCount = meshManager.getMemberBridges().size + 1
-                            )
-                        }
+                        memberBridges[memberId] = newBridge
+                        setupMemberBridge(newBridge, memberId)
                         _groupInfo.value = _groupInfo.value.copy(
-                            memberCount = meshManager.getMemberBridges().size + 1
+                            memberCount = memberBridges.size + 1
                         )
                     }
 
-                    // 首个连接的 bridge 也配置同样的转发逻辑
-                    bridge.setOnDataReceived { srcId2, pcmData ->
-                        val memberId = bridge.connectionId
-                        pipeline.onRemoteAudioReceived(memberId, pcmData)
-                        meshManager.getMemberBridges().forEach { (id, b) ->
-                            if (id != memberId && b.connectionState.value) {
-                                b.send(pcmData)
-                            }
-                        }
-                    }
-                    bridge.setOnDisconnected {
-                        if (_state.value == GroupState.CONNECTED) {
-                            Timber.d("TCP 意外断开，尝试重新连接...")
-                            mainHandler.post { reconnect() }
+                    // 采集音频 → 广播给所有 Member
+                    pipeline.setOnAudioCaptured { pcmData ->
+                        memberBridges.values.forEach {
+                            if (it.connectionState.value) it.send(pcmData)
                         }
                     }
 
                     // 启动 TCP Server（持续 accept，不 break）
                     bridge.setVerifyPin(groupInfo.value.pin)
-                    bridge.startServer()
+                    // Member 告知 GO 的真实 MAC → 更新并写入 BLE 广播
+                    bridge.onGoMacReceived = { mac ->
+                        Timber.w("GO 从 Member 获知自身 P2P MAC: $mac")
+                        meshManager.getWifiDirectManager().updateLocalP2pMac(mac)
+                    }
+                    // 主 bridge 断连后收到新连接时重新注册到 memberBridges
+                    bridge.onRebound = { newId ->
+                        memberBridges[newId] = bridge
+                        standbyMemberId = newId
+                        _groupInfo.value = _groupInfo.value.copy(memberCount = memberBridges.size + 1)
+                        Timber.w("GO: Member 重连主 bridge: $newId, 设为 standby")
+                    }
+                    bridge.startServer(
+                        p2pManager = meshManager.getWifiDirectManager().getP2pManager(),
+                        p2pChannel = meshManager.getWifiDirectManager().getP2pChannel()
+                    )
                 } else {
-                    // ===== Member 端: 单连接（不变）=====
+                    // ===== Member 端: 单连接 =====
                     pipeline.setOnAudioCaptured { pcmData ->
                         bridge.send(pcmData)
                     }
@@ -383,15 +466,30 @@ class GroupManager(private val context: Context) {
                     }
                     bridge.setOnDisconnected {
                         if (_state.value == GroupState.CONNECTED) {
-                            Timber.d("TCP 意外断开，尝试重新连接...")
-                            mainHandler.post { reconnect() }
+                            Timber.d("TCP 意外断开，启动 Leader 选举...")
+                            mainHandler.post { onLeaderLost() }
                         }
                     }
                     bridge.setOnConnectFailed {
                         meshManager.getWifiDirectManager().verifyFailedTryNext()
                     }
+                    // GO 返回 Member 自身 MAC + standby 标记
+                    // 一旦被指定为 standby 就不撤销（重连时 isFirstConnection=false 不会带 STANDBY）
+                    bridge.onMacReceived = { myMac, isStandby ->
+                        val keepStandby = isStandby || _groupInfo.value.isStandby
+                        _groupInfo.value = _groupInfo.value.copy(selfMac = myMac, isStandby = keepStandby)
+                        // 持久化 P2P MAC，下次启动或晋升时可用
+                        meshManager.getWifiDirectManager().updateLocalP2pMac(myMac)
+                        Timber.w("Member P2P MAC: $myMac, standby=$keepStandby")
+                    }
+                    // GO 运行时通过 CONTROL 帧指派 standby
+                    bridge.onStandbyAssigned = {
+                        _groupInfo.value = _groupInfo.value.copy(isStandby = true)
+                        Timber.w("Member: 被 GO 指派为 standby")
+                    }
+                    val goMac = meshManager.getWifiDirectManager().discoveredGoMac
                     val goIp = meshManager.getWifiDirectManager().getGoIpAddress()
-                    bridge.connect(goIp, verifyPin = groupInfo.value.pin)
+                    bridge.connect(goIp, verifyPin = groupInfo.value.pin, goMac = goMac)
                 }
 
                 // Wi-Fi Direct 就绪意味着双方已联通，成员数至少 2
