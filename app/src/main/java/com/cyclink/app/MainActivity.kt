@@ -2,6 +2,7 @@ package com.cyclink.app
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
@@ -45,6 +46,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // 通话音量流，物理音量键控制通话/蓝牙 SCO 音量
+        volumeControlStream = AudioManager.STREAM_VOICE_CALL
 
         // 检查设备兼容性
         if (!isDeviceSupported()) {

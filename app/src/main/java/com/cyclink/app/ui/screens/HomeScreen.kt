@@ -10,6 +10,9 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.filled.PhoneInTalk
+import androidx.compose.material.icons.filled.Campaign
+import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -148,10 +151,12 @@ fun HomeScreen() {
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    // 麦克风 + 扬声器 控制按钮
+                    // 麦克风 + 扬声器静音 + 听筒/扬声器切换
                     val pipeline = groupManager.getAudioPipeline()
                     var isMicMuted by remember { mutableStateOf(false) }
                     var isSpeakerMuted by remember { mutableStateOf(false) }
+                    val isSpeakerphoneOn by pipeline.isSpeakerphoneOn.collectAsState()
+                    val isBtConnected by pipeline.isBluetoothHeadsetConnected.collectAsState()
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -175,11 +180,9 @@ fun HomeScreen() {
                                 contentDescription = if (isMicMuted) "麦克风已静音" else "麦克风已开启",
                                 modifier = Modifier.size(20.dp)
                             )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(if (isMicMuted) "麦克风关" else "麦克风开", style = MaterialTheme.typography.bodyMedium)
                         }
 
-                        Spacer(modifier = Modifier.width(12.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
 
                         FilledTonalButton(
                             onClick = {
@@ -199,8 +202,36 @@ fun HomeScreen() {
                                 contentDescription = if (isSpeakerMuted) "扬声器已静音" else "扬声器已开启",
                                 modifier = Modifier.size(20.dp)
                             )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(if (isSpeakerMuted) "扬声器关" else "扬声器开", style = MaterialTheme.typography.bodyMedium)
+                        }
+
+                        Spacer(modifier = Modifier.width(8.dp))
+
+                        // 听筒/扬声器/蓝牙路由切换
+                        FilledTonalButton(
+                            onClick = {
+                                if (!isBtConnected) {
+                                    pipeline.toggleSpeakerphone()
+                                }
+                            },
+                            modifier = Modifier.height(44.dp).weight(1f),
+                            enabled = !isBtConnected,
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = if (isBtConnected)
+                                    MaterialTheme.colorScheme.tertiaryContainer
+                                else if (isSpeakerphoneOn)
+                                    MaterialTheme.colorScheme.primaryContainer
+                                else
+                                    MaterialTheme.colorScheme.secondaryContainer
+                            )
+                        ) {
+                            Icon(
+                                imageVector = if (isBtConnected) Icons.Default.Bluetooth
+                                    else if (isSpeakerphoneOn) Icons.Default.Campaign
+                                    else Icons.Default.PhoneInTalk,
+                                contentDescription = if (isBtConnected) "蓝牙耳机"
+                                    else if (isSpeakerphoneOn) "扬声器模式" else "听筒模式",
+                                modifier = Modifier.size(20.dp)
+                            )
                         }
                     }
 

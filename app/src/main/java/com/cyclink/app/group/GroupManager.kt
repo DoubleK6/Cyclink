@@ -58,7 +58,7 @@ class GroupManager(private val context: Context) {
     private val meshManager = MeshManager(context)
     private val leAudioManager = meshManager.getLeAudioManager()
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-    private val audioPipeline = AudioPipeline(audioManager)
+    private val audioPipeline = AudioPipeline(context, audioManager)
 
     private val leaderElection = LeaderElection()
     private val mainHandler = Handler(Looper.getMainLooper())
